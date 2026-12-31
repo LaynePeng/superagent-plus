@@ -11,7 +11,7 @@ git clone https://github.com/LaynePeng/superagent-plus.git && cd superagent-plus
 ./install.sh                     # builds the bundle, creates the DSH profile and links the bundle into it
 scripts/superagent-plus start    # runs DSH in a tmux session and prints the panel address
 scripts/superagent-plus setup-test   # turns Chat on and lets the identity "tester" ask for work
-scripts/superagent-plus chat send "在工单目录里创建 notes.md，用一句话介绍这个仓库，然后报告 ready。不要创建 PR。" --wait
+scripts/superagent-plus chat send "Create notes.md in the ticket directory with a one-sentence introduction to this repository, then report ready. Do not open a pull request." --wait
 ```
 
 You need DSH `0.4.0-rc.2` or a later `0.4.x` (the range is `engines.dsh` in `package.json`), Node.js 22.19+ or 24+, pnpm, tmux and Python 3. The DSH profile needs a model provider; configure one in DSH if you have not run it with a model before.
@@ -40,7 +40,7 @@ Send `x-orchestrator-request: 1` with every request. A `message_id` makes a subm
 
 ## GitHub and Feishu
 
-GitHub is optional. While its Source names neither a repository nor a CLI it stays off, and Chat and Feishu keep working; when it names an account that setup cannot use, only the GitHub Source pauses and the panel shows why. To take work from GitHub or Feishu, follow [SETUP.md](SETUP.md) or the Settings chapter of the deployment guide.
+GitHub is optional. While its Source names neither a repository nor a CLI it stays off, and Chat and Feishu keep working; when it names an account that setup cannot use, only the GitHub Source pauses and the panel shows why. To take work from GitHub or Feishu, follow [SETUP.md](SETUP.md) or the Settings chapter of the deployment guide. GitHub can also push its events to the Source through a webhook instead of waiting for the next poll; the deployment guide's *GitHub webhook* section describes the settings and the reverse proxy or tunnel that GitHub needs to reach the receiver.
 
 ## What is implemented, and what is designed
 
@@ -48,6 +48,7 @@ GitHub is optional. While its Source names neither a repository nor a CLI it sta
 | --- | --- |
 | Local Chat Source, its management routes and the Chat page | Implemented |
 | Source-level readiness: an unconfigured or failing GitHub Source pauses GitHub alone | Implemented |
+| A GitHub webhook receiver that delivers events as they happen, with polling kept as the fallback | Implemented |
 | DSH 0.4 compatibility: bundle names, launch-token authentication for scripts, and the subagent interface used when work stops | Implemented and verified against DSH 0.4.0-rc.2 with a Chat task from submission to reply |
 | Worker runtime as a replaceable adapter, with DSH native and DSH SDK peer modes | Designed, not built; see [docs/010-enterprise-worker-and-storage.md](docs/010-enterprise-worker-and-storage.md) |
 | Configurable storage: SQLite by default, PostgreSQL behind the same ports | Designed, not built |

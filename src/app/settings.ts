@@ -11,6 +11,7 @@ import { resolveRoleModel } from './role-models.ts'
 import { changedPaths, settingsNotice } from './notices.ts'
 import type { Sessions } from './sessions.ts'
 import { setupChanged, type Setup } from './setup.ts'
+import { webhookKey } from '../deployment.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 
@@ -173,7 +174,8 @@ export class Settings {
       const delivery = await sessions.delivery(`settings:${block}`)
       return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
     }
-    const restarting = setupChanged(old, settings) || !this.host.setup.configured()
+    // A changed webhook setting restarts too, because its receiver starts with the GitHub plugin.
+    const restarting = setupChanged(old, settings) || webhookKey(old.sources.github?.config) !== webhookKey(settings.sources.github?.config) || !this.host.setup.configured()
     const before = policyVersion(old), after = policyVersion(settings)
     const scope = (version: SettingsValue) => ({
       scope: (input: { source: string; meta: Record<string, unknown> }) => this.host.sources.scope(input, version) })

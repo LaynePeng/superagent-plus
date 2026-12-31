@@ -49,6 +49,13 @@ export const GithubAccountsSchema = z.object({
 export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
 /** Source configuration keys that affect deployment setup and trigger a restart when changed. */
 export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape), feishu: Object.keys(FeishuBotSchema.shape) }
+/** The GitHub webhook settings that restart dsh-superagent when they change, because the receiver starts with the plugin. */
+export const WEBHOOK_FIELDS = ['webhookPort', 'webhookHost', 'webhookPath', 'webhookSecret'] as const
+/** The webhook settings that matter for a restart: an empty key while the port is 0, so filling in defaults changes nothing. */
+export const webhookKey = (config: Record<string, unknown> | undefined): string => {
+  const port = Number(config?.webhookPort ?? 0)
+  return port > 0 ? JSON.stringify(WEBHOOK_FIELDS.map(key => config?.[key] ?? '')) : ''
+}
 
 export interface Deployment extends Machine {
   repository: string

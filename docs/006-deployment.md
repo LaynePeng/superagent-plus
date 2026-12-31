@@ -146,7 +146,7 @@ Check dsh-superagent: run `scripts/dsh-superagent --profile superagent status` i
 
 Setup must succeed before polling or work starts. Overview lists missing requirements and links to their settings. GitHub is optional: while the GitHub Source names neither a repository nor a CLI, it stays off and everything else runs, which is how a Chat-only installation works; when it names one that setup cannot use, only the GitHub Source pauses, with its problem on its card and under `githubProblem`. A settings change runs setup again. If you fix something outside the application, such as CLI authentication, choose **Check again**.
 
-1. **Sources.** Set the GitHub repository (`owner/name`) and agent CLI, for example `/home/me/.local/bin/gh-agent`. Requests normally arrive through the agent account's notifications. A new Issue or comment mentioning the account arrives on the next poll; adding a mention by editing an existing Issue body does not. Post a new comment instead. For Feishu, set the bot CLI, chats, each chat's receive-all or mentions-only mode, and whether to receive direct messages.
+1. **Sources.** Set the GitHub repository (`owner/name`) and agent CLI, for example `/home/me/.local/bin/gh-agent`. Requests normally arrive through the agent account's notifications. A new Issue or comment mentioning the account arrives on the next poll; adding a mention by editing an existing Issue body does not. Post a new comment instead. For Feishu, set the bot CLI, chats, each chat's receive-all or mentions-only mode, and whether to receive direct messages. The advanced GitHub fields configure an optional webhook receiver, described below.
 2. **Policy.** The two example rules can be edited or removed. Under **On each Source**, add the GitHub accounts and Feishu users who may ask for work; until a list has someone, no request can become a Ticket. With Feishu, a chat can be chosen to sync the list from, at startup and on **Sync now**.
 3. **Execution.** The directory root and a prepare command. To give each Ticket a checkout of the repository:
 
@@ -157,6 +157,16 @@ Setup must succeed before polling or work starts. Overview lists missing require
 
    List personal CLIs, such as one signed in to your own account, as blocked commands.
 4. **Prompts.** Set the team sections: the GitHub disclosure line, review bots, the commit author and the auto-merge condition.
+
+### GitHub webhook (optional)
+
+By default the GitHub Source learns of comments, reviews, pull requests and check results by polling, once a minute by default. A webhook delivers each event as it happens, so a request no longer waits for the next poll; polling continues as the fallback and both paths produce the same Trigger ids, so an event that arrives twice is stored once.
+
+Under the GitHub Source's advanced settings, set the **Webhook port** (any port above 0 turns the receiver on), the **Webhook host** (the loopback address by default), the **Webhook path** and the **Webhook secret**. In the repository's GitHub settings, add a webhook that sends JSON events to a URL that reaches this port with the same secret. GitHub cannot reach a loopback address, so expose the receiver behind a reverse proxy or a tunnel that forwards to the host and port; the receiver itself only listens where it is told to.
+
+The receiver accepts an event only when its `X-Hub-Signature-256` header matches the secret, and it refuses every event while no secret is set, so an open port without a secret accepts nothing. It answers GitHub as soon as an event is verified, then hands the event to the Engine in the background; a failure is reported under the `github-webhook` health entry and never changes the answer GitHub received. A change to a webhook setting restarts dsh-superagent, because the receiver starts with the GitHub plugin. The secret is kept in the local state directory with the rest of the settings.
+
+These events are handled: issue and pull request conversation comments, inline review comments and reviews (each becomes the Trigger the poller would produce), newly opened Issues and pull requests when the corresponding observation switch is on, a closed pull request (its Tickets end by the usual rule), and a new head or completed checks (one polling round runs at once, because check results are compared and reported by the poller). Events of another repository, the agent's own events and unsupported event types are ignored.
 
 ### Management API
 
@@ -194,6 +204,7 @@ Health entries are grouped by responsibility:
 | `assessment`, `launch`, `delivery`, `relay`, `notice`, `reply` | Stored work described in [003 Execution](003-execution.md); delivery counts waiting work, while reply covers Channel messages |
 | `worker` | Executor Session event handling; appears after its first failure |
 | `github`, `feishu`, `history` | Source polling, events and history recovery |
+| `github-webhook` | The GitHub webhook receiver: ready while it listens, off while no port is set, in error after an event failed to process |
 | `chat` | The local Chat Source, ready while it is enabled |
 | `sync:<source id>` | Allowed-list synchronization |
 

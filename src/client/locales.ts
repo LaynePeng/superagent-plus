@@ -32,6 +32,7 @@ const TEXT = {
   'source.feishu': ['飞书', 'Feishu'],
   'source.chat': ['本地 Chat', 'Local Chat'],
   'health.chat': ['本地 Chat 来源', 'Local Chat Source'],
+  'health.github-webhook': ['GitHub webhook', 'GitHub webhook'],
   'source.github': ['GitHub', 'GitHub'],
   'source.github-issue': ['GitHub Issue', 'GitHub Issue'],
   'health.github': ['GitHub 来源', 'GitHub Source'],

@@ -8,6 +8,7 @@ import { ciCounts, ciFact, ciFailures, ciSummary, githubThreadContext, pullCheck
 import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, issueTrigger, IssueSchema, pullTrigger, SOURCE }
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
+import { startGithubWebhook } from './github-webhook.ts'
 import type { GithubComment, PullRef } from './github-trigger.ts'
 import { observePull, pullsOf, readPull, type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
@@ -25,7 +26,10 @@ const NotificationSchema = z.looseObject({
 const GithubConfigSchema = GithubAccountsSchema.extend({ pollSeconds: z.number().int().min(60).max(3600).default(60),
   failuresBeforeError: z.number().int().min(1).max(20).default(3),
   observeIssues: z.boolean().default(false), observePulls: z.boolean().default(false), observeComments: z.boolean().default(false),
-  observeCi: z.boolean().default(false) }).strict()
+  observeCi: z.boolean().default(false),
+  // A webhook pushes events to the Source instead of waiting for the next poll; polling remains as the fallback.
+  webhookPort: z.number().int().min(0).max(65535).default(0), webhookHost: z.string().trim().default('127.0.0.1'),
+  webhookPath: z.string().regex(/^\/[A-Za-z0-9_\-/]*$/).default('/github-webhook'), webhookSecret: z.string().default('') }).strict()
 export type GithubConfig = z.infer<typeof GithubConfigSchema>
 const OBSERVED = { issues: 'observeIssues', pulls: 'observePulls', comments: 'observeComments', ci: 'observeCi' } as const
 type Scope = keyof typeof OBSERVED
@@ -54,13 +58,20 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'observeComments', type: 'switch', label: { zh: '接收仓库里的评论', en: 'Receive comments in the repository' },
       hint: { zh: '打开后，Issue 和 PR 上没有 @ 智能体的评论和代码评论也会收到，由策略的接收表决定是否成为候选。', en: 'Comments and review comments on Issues and PRs that do not mention the agent are received too, and the Policy\'s admission table decides whether they become candidates.' } },
     { key: 'observeCi', type: 'switch', label: { zh: '接收默认分支的 CI', en: 'Receive the default branch\'s CI' },
-      hint: { zh: '打开后，默认分支的 CI 失败和恢复会收到，由策略的接收表决定是否成为候选。', en: 'Failures of the default branch\'s CI, and its recovery, are received, and the Policy\'s admission table decides whether they become candidates.' } }],
+      hint: { zh: '打开后，默认分支的 CI 失败和恢复会收到，由策略的接收表决定是否成为候选。', en: 'Failures of the default branch\'s CI, and its recovery, are received, and the Policy\'s admission table decides whether they become candidates.' } },
+    { key: 'webhookPort', type: 'number', advanced: true, min: 0, max: 65535, label: { zh: 'webhook 端口（0 为关闭）', en: 'Webhook port (0 is off)' },
+      hint: { zh: '设置后，GitHub 的事件推送到这个端口，不必等到下一次轮询；轮询仍然保留作为兜底。保存后重启生效。', en: 'When set, GitHub pushes events to this port instead of waiting for the next poll; polling remains as the fallback. Saving restarts dsh-superagent.' } },
+    { key: 'webhookHost', type: 'text', advanced: true, label: { zh: 'webhook 监听地址', en: 'Webhook host' },
+      hint: { zh: '默认只监听本机。要让 GitHub 访问到，需要在反向代理或隧道后面暴露，并由代理转发到这个地址。', en: 'The loopback address by default. For GitHub to reach it, expose it behind a reverse proxy or a tunnel that forwards to this address.' } },
+    { key: 'webhookPath', type: 'text', advanced: true, pattern: '/[A-Za-z0-9_/-]*', label: { zh: 'webhook 路径', en: 'Webhook path' } },
+    { key: 'webhookSecret', type: 'text', advanced: true, label: { zh: 'webhook 密钥', en: 'Webhook secret' },
+      hint: { zh: 'GitHub webhook 设置里的密钥，用来验证每个请求的签名。为空时接收器拒绝所有事件。它保存在本机状态目录中。', en: 'The secret of the GitHub webhook settings, used to verify the signature of every request. While it is empty the receiver refuses every event. It is kept in the local state directory.' } }],
   // What the Source observes across the repository it receives in full; elsewhere, only what addresses the agent.
   scope: ({ meta }, config) => {
     const row = scopeOf(meta)
     return { listened: true, observed: row !== undefined && config[OBSERVED[row]], ...row ? { row } : {} }
   },
-  health: ['github'],
+  health: ['github', 'github-webhook'],
   channel: { send: sendGithub, link: githubLink },
   threadContext: githubThreadContext,
   // `#12`, `12`, or the page of an Issue or PR, of any repository, names Thread 12.
@@ -111,6 +122,18 @@ export const name = 'dsh-superagent-github'
 export const inject = ['orchestrator']
 export function apply(ctx: Context): void {
   ctx.effect(() => ctx.orchestrator.sources.register(githubKind), 'github: source kind')
+  ctx.effect(() => {
+    // The webhook receiver starts once the deployment is known; its port and secret come from the Source configuration.
+    const source = sourceContext(ctx.orchestrator, githubKind)
+    const controller = new AbortController()
+    const running = source.ready.then(async () => {
+      if (!source.configured()) return
+      const config = source.config<GithubConfig>(SOURCE)
+      if (!config) { source.report('github-webhook', health('paused', 'sourceOff')); return }
+      await startGithubWebhook(source, config, async () => { if (source.config(SOURCE)) await pollRound(source, controller.signal) }, controller.signal)
+    }).catch((error: unknown) => { source.report('github-webhook', { state: 'error', detail: `The webhook receiver did not start: ${String(error)}` }) })
+    return async () => { controller.abort(); await running }
+  }, 'github: webhook receiver')
   ctx.effect(() => {
     const source = sourceContext(ctx.orchestrator, githubKind)
     const controller = new AbortController()
