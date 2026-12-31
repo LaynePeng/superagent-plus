@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# superagent-plus: install the bundle into a DSH profile and talk to it from the terminal.
+#
+#   scripts/superagent-plus install [--profile P] [--port N] [--state-dir DIR] [--no-build]
+#   scripts/superagent-plus start | stop | restart | status [--profile P]
+#   scripts/superagent-plus setup-test [--profile P] [--port N] [--sender NAME]
+#   scripts/superagent-plus chat send "<request>" [--conversation C] [--root ID] [--sender S] [--message-id ID] [--wait]
+#   scripts/superagent-plus chat show <thread key> [--profile P] [--port N]
+#   scripts/superagent-plus url [--profile P] [--port N]
+#
+# The default profile is `superagent-plus` on port 3082; set SUPERAGENT_PLUS_PROFILE or SUPERAGENT_PLUS_URL to change them.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PROFILE="${SUPERAGENT_PLUS_PROFILE:-superagent-plus}"
+PORT="${SUPERAGENT_PLUS_PORT:-3082}"
+STATE_DIR="${SUPERAGENT_PLUS_STATE_DIR:-}"
+DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
+PROFILE_DIR="$DSH_HOME/profiles/$PROFILE"
+SENDER="tester"
+
+need() { command -v "$1" >/dev/null 2>&1 || { echo "missing $1: $2" >&2; exit 1; }; }
+url_base() { echo "${SUPERAGENT_PLUS_URL:-http://127.0.0.1:$PORT}"; }
+# DSH 0.4 admits scripts only with the Cookie that the launch token exchanges for. The token comes from SUPERAGENT_PLUS_TOKEN,
+# or from the newest startup log of the service script.
+token() {
+  if [ -n "${SUPERAGENT_PLUS_TOKEN:-}" ]; then printf '%s' "$SUPERAGENT_PLUS_TOKEN"; return; fi
+  local log
+  log="$(ls -t "$ROOT"/.artifacts/dsh-superagent-"$PROFILE"-*.log 2>/dev/null | head -1 || true)"
+  if [ -n "$log" ]; then grep -o "dsh web: http://127.0.0.1:$PORT/?token=[^ ]*" "$log" | tail -1 | sed 's/.*token=//' || true; fi
+}
+JAR="${TMPDIR:-/tmp}/superagent-plus-$PROFILE.jar"
+request() { # request METHOD PATH [JSON] [--fresh]
+  local method="$1" path="$2" body="${3:-}" fresh="${4:-}" args=(-sS -m 10 -X "$method" -H 'x-orchestrator-request: 1')
+  [ -n "$body" ] && args+=(-H 'content-type: application/json' -d "$body")
+  [ -f "$JAR" ] && args+=(-b "$JAR")
+  curl "${args[@]}" "$(url_base)/orchestrator/api/$path"
+}
+api() { # api METHOD PATH [JSON]
+  local method="$1" path="$2" body="${3:-}" t out
+  t="$(token)"
+  if [ -n "$t" ] && [ ! -s "$JAR" ]; then curl -sS -m 5 -o /dev/null -c "$JAR" "$(url_base)/?token=$t" || true; fi
+  out="$(request "$method" "$path" "$body")"
+  # A Cookie from an earlier launch no longer admits: exchange the current token once more.
+  if [ "$(printf '%s' "$out" | tr -d '[:space:]')" = "unauthorized" ] && [ -n "$t" ]; then
+    rm -f "$JAR"; curl -sS -m 5 -o /dev/null -c "$JAR" "$(url_base)/?token=$t" || true
+    out="$(request "$method" "$path" "$body")"
+  fi
+  if [ "$(printf '%s' "$out" | tr -d '[:space:]')" = "unauthorized" ]; then
+    echo "unauthorized: DSH did not admit this script. Start the service with scripts/superagent-plus start, or set SUPERAGENT_PLUS_TOKEN to the token of its 'dsh web' URL." >&2; exit 1
+  fi
+  printf '%s' "$out"
+}
+json() { python3 -c 'import json,sys; value=json.load(sys.stdin); print(eval(sys.argv[1], {"json": json}, {"v": value}))' "$1"; }
+service() { DSH_SUPERAGENT_PROFILE="$PROFILE" DSH_SUPERAGENT_URL="$(url_base)" python3 "$ROOT/scripts/dsh-superagent" "$@"; }
+
+install() {
+  local no_build=false
+  while [ $# -gt 0 ]; do case "$1" in --profile) PROFILE="$2"; shift 2;; --port) PORT="$2"; shift 2;; --state-dir) STATE_DIR="$2"; shift 2;;
+    --no-build) no_build=true; shift;; *) echo "unknown option $1" >&2; exit 2;; esac; done
+  PROFILE_DIR="$DSH_HOME/profiles/$PROFILE"
+  STATE_DIR="${STATE_DIR:-$DSH_HOME/state/$PROFILE}"
+  need dsh "install DeepSeek Harness first; its version must satisfy engines.dsh in package.json"
+  command -v tmux >/dev/null 2>&1 || echo "note: tmux is not installed; install it before \"scripts/superagent-plus start\"" >&2
+  need node "Node.js 22.19+ or 24+"; need pnpm "pnpm 11+"; need python3 "the service script needs Python 3"
+  echo "dsh $(dsh --version 2>/dev/null | head -1)"
+  if [ "$no_build" = false ]; then (cd "$ROOT" && pnpm install --frozen-lockfile && pnpm build); fi
+  if [ ! -d "$PROFILE_DIR" ]; then
+    echo "creating DSH profile $PROFILE from the web template"
+    dsh "$PROFILE" --from-default-profile web --dump-config >/dev/null
+  fi
+  # The profile template ships an empty patch file: fill it in. A file with other entries and no dsh-superagent entry gets ours appended.
+  local patch="$PROFILE_DIR/cordis.patch.yml" entries
+  entries="$(cat <<EOF
+- id: webserver
+  config:
+    host: 127.0.0.1
+    port: $PORT
+- id: dsh-superagent
+  config:
+    stateDir: $STATE_DIR
+EOF
+)"
+  if [ ! -f "$patch" ] || [ "$(grep -v '^#' "$patch" | tr -d '[:space:]')" = "[]" ]; then
+    printf '# Written by scripts/superagent-plus install. See docs/006-deployment.md for every key.\n%s\n' "$entries" >"$patch"
+    echo "wrote $patch"
+  elif ! grep -qE '^[[:space:]]*-?[:[:space:]]*id:[[:space:]]*dsh-superagent[[:space:]]*$' "$patch"; then
+    printf '\n# Added by scripts/superagent-plus install.\n%s\n' "$entries" >>"$patch"
+    echo "added the dsh-superagent entries to $patch"
+  else
+    echo "keeping $patch"
+  fi
+  mkdir -p "$STATE_DIR"
+  dsh plugin --profile "$PROFILE" add "link:$ROOT" 2>&1 | tail -3 || true
+  echo "installed. Next: scripts/superagent-plus start && scripts/superagent-plus setup-test"
+}
+
+setup_test() {
+  while [ $# -gt 0 ]; do case "$1" in --profile) PROFILE="$2"; shift 2;; --port) PORT="$2"; shift 2;; --sender) SENDER="$2"; shift 2;;
+    *) echo "unknown option $1" >&2; exit 2;; esac; done
+  local settings chat_rev policy_rev policy
+  settings="$(api GET settings)"
+  chat_rev="$(printf '%s' "$settings" | json 'v["sources"][[s["id"] for s in v["sources"]].index("chat")]["revision"]')"
+  policy_rev="$(printf '%s' "$settings" | json 'v["blocks"]["policy"]["revision"]')"
+  policy="$(printf '%s' "$settings" | json 'json.dumps(v["blocks"]["policy"]["value"])')"
+  api PUT settings/source:chat "{\"value\":{\"enabled\":true,\"config\":{}},\"revision\":$chat_rev}" >/dev/null
+  policy="$(printf '%s' "$policy" | SENDER="$SENDER" python3 -c 'import json,os,sys; p=json.load(sys.stdin); p.setdefault("sources",{})["chat"]={"allowed":[{"id":os.environ["SENDER"],"name":"Tester"}]}; print(json.dumps(p))')"
+  api PUT settings/policy "{\"value\":$policy,\"revision\":$policy_rev}" >/dev/null
+  echo "Chat is on and \"$SENDER\" may originate work. Try: scripts/superagent-plus chat send \"<a request>\" --sender $SENDER"
+}
+
+chat_send() {
+  local text="" conversation=default root="" message_id="" wait=false
+  if [ "${1:-}" = "--help" ] || [ $# -eq 0 ]; then echo 'usage: chat send "<request>" [--conversation C] [--root ID] [--sender S] [--message-id ID] [--wait]' >&2; exit 2; fi
+  text="$1"; shift
+  while [ $# -gt 0 ]; do case "$1" in --conversation) conversation="$2"; shift 2;; --root) root="$2"; shift 2;; --sender) SENDER="$2"; shift 2;;
+    --message-id) message_id="$2"; shift 2;; --wait) wait=true; shift;; *) echo "unknown option $1" >&2; exit 2;; esac; done
+  local body reply thread
+  body="$(TEXT="$text" CONV="$conversation" ROOT="$root" SENDER="$SENDER" MID="$message_id" python3 -c 'import json,os,sys; b={"conversation_id":os.environ["CONV"],"text":os.environ["TEXT"],"sender":os.environ["SENDER"]}
+for k,e in (("root_message_id","ROOT"),("message_id","MID")):
+    if os.environ[e]: b[k]=os.environ[e]
+print(json.dumps(b))')"
+  reply="$(api POST chat/messages "$body")"
+  echo "$reply"
+  thread="$(printf '%s' "$reply" | json 'v["thread_key"]')"
+  if [ "$wait" = true ]; then chat_wait "$thread"; fi
+}
+
+chat_wait() { # wait until the agent's first reply to the Thread is sent
+  local thread="$1" deadline=$((SECONDS + ${SUPERAGENT_PLUS_WAIT:-600})) items
+  while [ $SECONDS -lt $deadline ]; do
+    items="$(api GET "chat/threads/$(python3 -c 'import os,sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$thread")" | json '[i for i in v["items"] if i["direction"]=="out" and i.get("status")=="sent"]')"
+    if [ "$items" != "[]" ]; then printf '%s\n' "$items" | python3 -c 'import ast,sys; [print(i["text"]) for i in ast.literal_eval(sys.stdin.read())]'; return 0; fi
+    sleep 2
+  done
+  echo "no reply yet; the worker may still be running. Open $(url_base) and the Chat page, or run: chat show $thread" >&2
+  return 1
+}
+
+chat_show() {
+  local thread="${2:-}"
+  while [ $# -gt 2 ]; do case "$3" in --profile) PROFILE="$4"; shift 2;; --port) PORT="$5"; shift 2;; *) echo "unknown option $3" >&2; exit 2;; esac; done
+  [ -n "$thread" ] || { echo 'usage: chat show <thread key>' >&2; exit 2; }
+  api GET "chat/threads/$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$thread")" | python3 -c '
+import json, sys
+v = json.load(sys.stdin)
+tickets = ", ".join(t["id"] + " " + t["title"] for t in v["tickets"]) or "-"
+print(v["thread_key"], "| tickets:", tickets)
+for i in v["items"]:
+    who = i.get("sender") or ("agent" if i["direction"] == "out" else "?")
+    note = ""
+    if i.get("decision"): note = " [" + i["decision"] + "]"
+    elif i.get("filtered"): note = " [filtered: " + i["filtered"] + "]"
+    elif i.get("status"): note = " [" + i["status"] + "]"
+    print((i.get("at") or "-")[:19], who + note + ":", i["text"])
+'
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  install) install "$@";;
+  start|stop|restart|status) service "$cmd" "$@";;
+  setup-test) setup_test "$@";;
+  url) echo "$(url_base)";;
+  chat) case "${1:-}" in send) chat_send "${@:2}";; show) chat_show "$@";; *) echo "usage: $0 chat send|show ..." >&2; exit 2;; esac;;
+  *) sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2;;
+esac
